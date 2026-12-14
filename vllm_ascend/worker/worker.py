@@ -119,6 +119,7 @@ from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
     enable_sp,
+    is_950,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
@@ -587,6 +588,12 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
+
+        # Backport vllm-ascend 21b20d7e5 for A5 FP32/ND matmul.
+        # Respect an explicit cube type or enabled HF32.
+        if is_950() and torch.npu.matmul.cube_math_type is None and not torch.npu.matmul.allow_hf32:
+            torch.npu.matmul.cube_math_type = torch.npu.CubeMathType.KEEP_DTYPE
+            logger.info_once("A5: forcing fp32/ND matmul to the cube path (KEEP_DTYPE).")
 
         if enable_custom_op():
             register_device_print()

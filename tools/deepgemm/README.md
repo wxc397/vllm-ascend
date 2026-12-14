@@ -79,3 +79,9 @@ validation before using these extensions.
 - `DI151_MOE_LL=1` opts eligible EP4, DP4, PCP1 main-model experts into
   low-latency scheduling at a registered capacity up to 2560. Keep the setting
   identical across the expert group. Larger prefill budgets use automatic selection.
+
+The final worker change backports the A5 FP32/ND policy from vLLM-Ascend
+`21b20d7e5`. When no cube math type is set and HF32 is disabled, it selects
+`KEEP_DTYPE` for the worker. It can affect FP32 projections beyond C2.
+Leave BMM disabled when assessing this change. For a control with the original
+worker policy use the parent of the worker commit.
