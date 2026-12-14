@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os as _di151_os
 import typing
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
@@ -1136,6 +1137,13 @@ class DeepseekV41DecoderLayer(nn.Module):
             padding = padding.view(self.prefill_context_parallel_size, num_local_tokens)[
                 self.prefill_context_parallel_rank
             ]
+        if (_di151_os.getenv("DI151_PREFILL_PAD") == "1"
+                and self.prefill_context_parallel_size == 1
+                and hidden_states.dtype == torch.bfloat16):
+            # Keep the token dimension symbolic. Select, rather than multiply,
+            # so stale NaNs in padded rows are replaced and inputs stay read-only.
+            mask = padding[:num_local_tokens].view(-1, 1, 1)
+            return torch.where(mask, 0.0, hidden_states)
         return hidden_states.masked_fill(padding[:num_local_tokens].view(-1, 1, 1), 0)
 
     def _mega_mhc_ffn_input(self, x, residual, pre, post, comb):

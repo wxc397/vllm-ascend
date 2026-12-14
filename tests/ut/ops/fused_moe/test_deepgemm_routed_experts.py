@@ -29,9 +29,11 @@ def test_ambiguous_padding_extent_rejected():
         backend.local_padding(2)
 
 
+@pytest.mark.parametrize("low_latency", [None, True])
 @pytest.mark.parametrize("count", [0, 2])
-def test_apply_stages_inputs_masks_padding_and_launches_empty_ranks(count):
+def test_apply_stages_inputs_masks_padding_and_launches_empty_ranks(count, low_latency):
     backend = adapter.DeepGemmRoutedExperts.__new__(adapter.DeepGemmRoutedExperts)
+    backend.di151_ll = low_latency
     backend.hidden, backend.capacity, backend.clamp = 64, 2, 7.0
     backend.pcp_size, backend.pcp_rank = 1, 0
     backend.buffer = SimpleNamespace(
@@ -46,6 +48,7 @@ def test_apply_stages_inputs_masks_padding_and_launches_empty_ranks(count):
     layer = SimpleNamespace(w13_weight=1, w13_weight_scale=2, w2_weight=3, w2_weight_scale=4)
 
     def kernel(out, w1, w2, buffer, **kwargs):
+        assert kwargs["low_latency"] is low_latency
         assert w1 == (1, 2) and w2 == (3, 4)
         assert torch.equal(buffer.topk_weights[:count], weights)
         expected = ids.masked_fill(padding.view(-1, 1), -1)

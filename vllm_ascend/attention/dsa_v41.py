@@ -8,6 +8,7 @@ before running the compressor, indexer and sparse-attention operators without
 moving cache or scheduler knowledge back into the model.
 """
 
+import os as _di151_os
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -16,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -704,8 +705,22 @@ class AscendDSAV41Impl:
             # Finish the input cast before query quantization starts on the
             # auxiliary stream, so the WKV matmul can overlap that quantization.
             self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-            kv = compressor.wkv(hidden_states_fp32)
-            score = compressor.wgate(hidden_states_fp32)
+            if (_di151_os.getenv("DI151_PREFILL_BMM") == "1" and ratio == 2
+                    and hidden_states_fp32.shape == (10240, 5120)
+                    and local_metadata.swa.num_prefills > 0
+                    and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+                    and all(type(proj) is nn.Linear and proj.bias is None
+                            and proj.weight.dtype == torch.float32
+                            and proj.weight.shape == (512, 5120)
+                            and not proj._forward_hooks and not proj._forward_pre_hooks
+                            for proj in (compressor.wkv, compressor.wgate))):
+                # Keep both projection weights and outputs in FP32. Do not change HF32.
+                lhs = hidden_states_fp32.unsqueeze(0)
+                kv = torch.bmm(lhs, compressor.wkv.weight.T.unsqueeze(0)).squeeze(0)
+                score = torch.bmm(lhs, compressor.wgate.weight.T.unsqueeze(0)).squeeze(0)
+            else:
+                kv = compressor.wkv(hidden_states_fp32)
+                score = compressor.wgate(hidden_states_fp32)
             latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin

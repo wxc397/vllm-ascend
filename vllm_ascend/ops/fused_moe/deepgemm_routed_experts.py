@@ -17,6 +17,9 @@ from vllm_ascend.utils import is_deepseek_v41
 
 
 class DeepGemmRoutedExperts:
+    di151_ll: bool | None = None
+    di151_gate = False
+
     def __init__(self, layer):
         config = get_current_vllm_config()
         ascend = get_ascend_config()
@@ -50,6 +53,19 @@ class DeepGemmRoutedExperts:
         import os
         self.di151_gate = os.getenv("DI151_DRAFT_GATE") == "1"
         self.clamp = moe.swiglu_limit
+        # Keep the decision identical across the EP group, even with uneven DP batches.
+        # This model selects six distinct logical experts and uses linear placement.
+        self.di151_ll = (
+            True if os.getenv("DI151_MOE_LL", "0") == "1"
+            and self.experts == 384 and self.topk == 6
+            and self.hidden == 5120 and self.intermediate == 2304
+            and group.world_size == 4 and parallel.data_parallel_size == 4
+            and parallel.prefill_context_parallel_size == 1
+            and 0 < self.capacity <= 2560
+            else None
+        )
+        if self.di151_ll:
+            logger.info_once("DI151 main MegaMoE low_latency=True, EP4 capacity=%d", self.capacity)
         self.pcp_size = parallel.prefill_context_parallel_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
         backend = load_deepgemm()
@@ -119,6 +135,7 @@ class DeepGemmRoutedExperts:
                     activation_clamp=self.clamp,
                     shared_l1_weights=self.shared_l1_weights,
                     shared_l2_weights=self.shared_l2_weights,
+                    low_latency=self.di151_ll,
                 )
             finally:
                 backend._C.set_dry_run(old)
@@ -266,6 +283,7 @@ class DeepGemmRoutedExperts:
             activation_clamp=self.clamp,
             shared_l1_weights=getattr(self, "shared_l1_weights", None),
             shared_l2_weights=getattr(self, "shared_l2_weights", None),
+            low_latency=self.di151_ll,
         )
         return out
 

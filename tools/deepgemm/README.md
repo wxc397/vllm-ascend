@@ -69,3 +69,13 @@ DeepSelect and TileKernels builds. For `DI151_NATIVE=1`, point
 directory from DeepInfer revision `a679bb86ce36e883a98a97733492b686e5b9a08e`.
 Keep the source hashes pinned. Mixed prefill and decode require separate
 validation before using these extensions.
+
+## Independent performance experiments
+
+- `DI151_PREFILL_BMM=1` uses FP32 BMM for eligible 10240-row C2 prefill
+  projections. This is distinct from the 64-row PCP4 BF16 projection.
+- `DI151_PREFILL_PAD=1` uses a masked selection for BF16 PCP1 MegaMHC inputs.
+  The mask still clears non-finite padding. This can also affect short batches.
+- `DI151_MOE_LL=1` opts eligible EP4, DP4, PCP1 main-model experts into
+  low-latency scheduling at a registered capacity up to 2560. Keep the setting
+  identical across the expert group. Larger prefill budgets use automatic selection.
