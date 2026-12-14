@@ -71,8 +71,11 @@ class DeepseekV41Compressor(nn.Module):
             prev_rows=prev_rows,
             prev_row_indices=prev_row_indices,
         )
-        return self.norm(pooled)
+        import os
+        return pooled if os.getenv("DI151_FUSED_WRITER")=="1" else self.norm(pooled)
 
     def forward(self, x):
         """Project an uncompressed source; ratio-2 uses ``pool_projected``."""
-        return self.norm(self.wkv(x))
+        import os
+        y=self.wkv(x)
+        return y if os.getenv("DI151_FUSED_WRITER")=="1" else self.norm(y)

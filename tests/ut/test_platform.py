@@ -3205,6 +3205,21 @@ class TestNarrowVisibleDevices(TestBase):
             self.assertEqual(os.environ["ASCEND_RT_VISIBLE_DEVICES"], "5")
         self.assertEqual(args.device_ids, [0])
 
+    def test_rank_order_does_not_reorder_runtime_visibility(self):
+        args = self._namespace([0, 4, 1, 5, 2, 6, 3, 7])
+        with self._visible_devices_env("8,9,10,11,12,13,14,15"):
+            _narrow_visible_devices_to_device_ids(args)
+            self.assertEqual(os.environ["ASCEND_RT_VISIBLE_DEVICES"], "8,9,10,11,12,13,14,15")
+            self.assertEqual(args.device_ids, [0, 4, 1, 5, 2, 6, 3, 7])
+
+    def test_narrowed_subset_preserves_rank_order_after_repeated_parse(self):
+        args = self._namespace([5, 0, 3])
+        with self._visible_devices_env("8,9,10,11,12,13,14,15"):
+            for _ in range(2):
+                _narrow_visible_devices_to_device_ids(args)
+                self.assertEqual(os.environ["ASCEND_RT_VISIBLE_DEVICES"], "8,11,13")
+                self.assertEqual(args.device_ids, [2, 0, 1])
+
     def test_treats_ids_as_physical_when_visibility_is_unset(self):
         args = self._namespace([1, 3])
         with self._visible_devices_env(None):

@@ -587,6 +587,8 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 local_kwargs["rope_views"] = local_rope
             local_metadata = super().build(common_prefix_len, local_common, fast_build, **local_kwargs)
 
+        if local_metadata.flat_slot_mapping is None:
+            local_metadata.flat_slot_mapping = local_common.slot_mapping
         if not needs_global_metadata:
             return local_metadata
         c2_metadata = shared.get("c2_metadata")
@@ -672,8 +674,17 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
         c2_metadata = local_metadata.swa.c2_metadata
         compressor = attn.compressor
-        hidden_states_fp32 = hidden_states.float()
-        kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)
+        packed = getattr(compressor, '_di151_packed', None)
+        if (packed is not None and hidden_states.dtype == torch.bfloat16
+                and tuple(hidden_states.shape) == (64, 5120) and hidden_states.is_contiguous()
+                and hidden_states.device == packed.device):
+            from vllm_ascend.ops.di151_c2 import project
+            scores, kv = project(hidden_states, packed).split(512, dim=-1)
+            scores, kv = scores.contiguous(), kv.contiguous()
+        else:
+            hidden_states_fp32 = hidden_states.float()
+            kv = compressor.wkv(hidden_states_fp32)
+            scores = compressor.wgate(hidden_states_fp32)
         send_kv_scores = kv.new_zeros((c2_metadata.send_token_indices.numel(), 2 * compressor.width))
         if hidden_states.shape[0]:
             send_kv_scores.copy_(

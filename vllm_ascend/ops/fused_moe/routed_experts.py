@@ -575,6 +575,16 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     def _forward_with_preselected_comm(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, input_ids: torch.Tensor | None
     ):
+        backend = getattr(self, "_deepgemm_routed", None)
+        if backend is not None:
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=hidden_states, router_logits=router_logits,
+                enable_force_load_balance=_EXTRA_CTX.in_profile_run, input_ids=input_ids,
+            )
+            out = backend.apply(self, hidden_states, topk_weights, topk_ids)
+            if self.return_with_event:
+                return out, RoutedMoEMilestones()
+            return out
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
         # (compilation + capture), causing moe_layer_index to overflow.

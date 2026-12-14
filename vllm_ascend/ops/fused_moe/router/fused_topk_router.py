@@ -131,6 +131,9 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self.is_routing_input_ids_producer = False
 
     def _prepare_routing_input_ids(self, input_ids: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        backend = getattr(self, "_deepgemm_local_routing", None)
+        if backend is not None:
+            return backend.local_input_ids(input_ids, num_tokens)
         comm_type = _EXTRA_CTX.moe_comm_type
         buffer = self.routing_input_ids_buffer if comm_type == MoECommType.ALLGATHER else None
         if buffer is not None:

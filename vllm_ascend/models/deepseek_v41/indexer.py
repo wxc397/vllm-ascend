@@ -63,6 +63,7 @@ class DeepseekV41Indexer(nn.Module):
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         self.compress_ratio = compress_ratio
+        self.mqa_context = vllm_config.model_config.max_model_len
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
         self.rope_width = int(config.qk_rope_head_dim)
@@ -155,7 +156,12 @@ class DeepseekV41Indexer(nn.Module):
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
         if self.packed_cache_ops is not None:
-            self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
+            import os
+            if os.getenv("DI151_BLOCKED")=="1" and self.compress_ratio==2:
+                from vllm_ascend.ops.di151_blocked import write
+                write((k_cache,scale_cache),slots,key)
+            else:
+                self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
             if self.k_cache_folded is not None:
                 fold_indexer_cache_rows((k_cache, scale_cache), self.k_cache_folded.kv_cache, slots)
             return

@@ -190,6 +190,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             ):
                 self._forward_entry = torch.ops.vllm.ascend_moe_forward_shared_sp
 
+        from vllm_ascend.ops.fused_moe.deepgemm_routed_experts import configure_shared_experts
+
+        configure_shared_experts(self)
         setup_moe_comm_method(self.moe_config)
         # Communication objects are shared across MoE layers. Keep the bound
         # activation with its owning layer when a later layer replaces them.
@@ -396,6 +399,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # CPython and falls back to nn.Module.__getattr__, which reports a
         # misleading "no attribute '_megamoe_shared_expert_fused'" error.
         shared_experts = getattr(self, "ascend_shared_experts", None)
+        if getattr(self, "_deepgemm_shared_requested", False):
+            backend = getattr(self.routed_experts, "_deepgemm_routed", None)
+            return (
+                backend is not None and backend.num_shared_experts > 0
+                and shared_experts is not None and shared_experts.megamoe_shared_weights_ready
+            )
         return (
             shared_experts is not None
             and getattr(shared_experts, "megamoe_shared_weights_ready", False)
@@ -629,6 +638,16 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits=router_logits,
                     input_ids=input_ids,
                 )
+            if getattr(self, "_deepgemm_shared_requested", False) and self._megamoe_shared_expert_fused:
+                if self.is_internal_router:
+                    backend = getattr(self.routed_experts, "_deepgemm_routed", None)
+                    if backend is not None and backend.can_use_mega_gate(self.routed_experts, self.gate, hidden_states):
+                        return None, backend.apply(self.routed_experts, hidden_states, None, None, gate=self.gate)
+                    router_logits = self._compute_router_logits(hidden_states, router_logits)
+                routed_out, _ = self.routed_experts.forward_impl(
+                    hidden_states=hidden_states, router_logits=router_logits, input_ids=input_ids,
+                )
+                return None, routed_out
             multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
             if multistream_overlap:
                 torch.npu.super_kernel_scope_begin(None)

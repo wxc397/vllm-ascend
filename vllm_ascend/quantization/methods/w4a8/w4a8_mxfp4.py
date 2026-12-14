@@ -23,6 +23,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import WeightFormat
@@ -309,6 +310,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         """
         if getattr(layer, "_mxfp4_transformed", False):
             return
+        if get_ascend_config().enable_deepgemm_mega_moe:
+            from vllm_ascend.ops.fused_moe.deepgemm_routed_experts import DeepGemmRoutedExperts
+
+            layer._deepgemm_routed = DeepGemmRoutedExperts(layer)
+            layer._mxfp4_transformed = True
+            return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
         # Evaluate after distributed initialization, when the EP group exists.
         self.use_expert_weight_list = self.use_expert_weight_list or use_cann_megamoe(get_current_vllm_config())
@@ -383,6 +390,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         Reverses the transpose, casts the expert weights back to ND (format 2),
         and restores the scales' original shapes.
         """
+        if getattr(layer, "_deepgemm_routed", None) is not None:
+            raise RuntimeError("RL weight reload is not supported with DeepGEMM routed experts")
         if not getattr(layer, "_mxfp4_transformed", False):
             return
         if self.use_expert_weight_list:

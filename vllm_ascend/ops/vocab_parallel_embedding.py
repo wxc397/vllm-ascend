@@ -587,6 +587,12 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        if getattr(lm_head, "use_deepgemm_lmhead", False) and type(lm_head.quant_method) is UnquantizedEmbeddingMethod:
+            from vllm_ascend.ops.deepgemm_lmhead import try_project
+
+            logits = try_project(lm_head, hidden_states, embedding_bias, self.head_dtype)
+            if logits is not None:
+                return logits
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(

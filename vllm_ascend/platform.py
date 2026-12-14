@@ -154,7 +154,7 @@ def _narrow_visible_devices_to_device_ids(engine_args) -> None:
     initializes chip 4 as well and npu-smi reports a process on both cards.
 
     Narrowing the environment before that import keeps every other chip untouched.
-    The ids are renumbered to ``0..N-1`` so the worker-side two-stage mapping
+    The ids are remapped into sorted runtime visibility so the worker-side mapping
     (local_rank -> assigned id -> visible ordinal) resolves the same physical
     chips, and child processes inherit the narrowed set.
     """
@@ -189,12 +189,15 @@ def _narrow_visible_devices_to_device_ids(engine_args) -> None:
         # vLLM rejects duplicate ids later; keep the error path untouched.
         return
 
-    new_env = ",".join(physical)
+    # CANN requires ascending numeric visibility. Preserve the requested
+    # rank order through device_ids rather than reordering the runtime list.
+    runtime_visible = sorted(physical, key=int) if all(item.isdigit() for item in physical) else physical
+    new_env = ",".join(runtime_visible)
     if new_env == current_env:
         return
 
     os.environ[_DEVICE_VISIBILITY_ENV_VAR] = new_env
-    engine_args.device_ids = list(range(len(physical)))
+    engine_args.device_ids = [runtime_visible.index(item) for item in physical]
     logger.info(
         "Narrowed %s from %s to %s for device ids %s; no other NPU will be initialized.",
         _DEVICE_VISIBILITY_ENV_VAR,

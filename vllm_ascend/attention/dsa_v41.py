@@ -363,6 +363,7 @@ class AscendDSAV41Impl:
     """
 
     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
+        self.enable_deepgemm_wo_projection = get_ascend_config().enable_deepgemm_wo_projection
         self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
         self.prefix = prefix
         self.layer_name = f"{prefix}.attn"
@@ -544,11 +545,16 @@ class AscendDSAV41Impl:
             prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
             prepared.quantize_done = aux_stream.record_event()
 
-    def _project_output(self, attn, output, hidden_states, *, projected):
+    def _project_output(self, attn, output, hidden_states, *, projected, decode_only=False):
         padded = output
         if output.shape[0] != hidden_states.shape[0]:
             padded = output.new_zeros((hidden_states.shape[0], output.shape[1], output.shape[2]))
             padded[: output.shape[0]] = output
+        if decode_only and self.enable_deepgemm_wo_projection:
+            from vllm_ascend.attention.deepgemm_wo_projection import try_project_wo
+
+            if try_project_wo(attn.dsa_attn.dsa_attn.impl, padded, projected):
+                return projected
         attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
         return projected
 
@@ -560,52 +566,115 @@ class AscendDSAV41Impl:
         the Cube matmuls; the final join makes SWA writes visible to attention.
         PCP gathers KV through its cache-write override on the current stream.
         """
+        import os
+        global_meta=getattr(swa_metadata,"global_metadata",None)
+        front=getattr(attn,'_di_front',None)
+        if front is not None and front[0].shape != hidden_states.shape:
+            front=None
+        if (os.getenv("DI151_QKV_LORA")=="1" and os.getenv("DI151_NATIVE")=="1"
+                and 21 <= self.role.layer_idx < 40 and not self.role.is_index_source and hasattr(attn,"_di_qb")
+                and hidden_states.shape[0]==64 and global_meta is not None
+                and global_meta.num_actual_tokens==256 and global_meta.num_prefills==0
+                and global_meta.num_actual_reqs==64):
+            from vllm_ascend.ops.di151_qkvlora import project
+            rope=torch.cat((cos[:,0,0,::2],sin[:,0,0,::2]),dim=-1).float()
+            q,packed=project(hidden_states,attn.front_qkv_nt,attn.front_qkv_sf,attn._di_qb,attn._di_sb,
+                attn._di_qw,attn.kv_norm.weight,rope,attn.q_norm.variance_epsilon,attn._di_qb_n,*(front if front is not None else (None,None)))
+            from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPImpl
+            gathered=AscendDSAV41PCPImpl._gather_cache_rows(packed,swa_metadata)
+            scatter_cache_sk(attn.dsa_attn.swa_cache_layer.kv_cache,global_meta.slot_mapping,gathered)
+            return q.unflatten(-1,(-1,attn.head_dim)),None
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
         v1_impl = attn.dsa_attn.dsa_attn.impl
         wq_a, wkv, wq_b = v1_impl.cv_wq_a, v1_impl.cv_wkv, v1_impl.cv_wq_b
-        # ModelSlim wraps different quantization schemes in the same adapter.
-        q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
-        kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
-        share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
-        # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
-        q_quant, q_scale = wq_a.quantize(hidden_states)
-        kv_quant_done = None
-        if share_quant:
-            kv_quant, kv_scale = q_quant, q_scale
+        if hasattr(attn,"front_qkv_nt"):
+            from vllm_ascend.models.deepseek_v41.front_qkv_handoff import project_bf16_qkv
+            packed=project_bf16_qkv(hidden_states,attn.front_qkv_nt,attn.front_qkv_sf,front)
+            q_a,kv=packed.split((attn.q_lora_rank,attn.head_dim),dim=-1)
+            kv_matmul_done=None
         else:
-            q_quant_done = main_stream.record_event()
+            # ModelSlim wraps different quantization schemes in the same adapter.
+            q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
+            kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
+            share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
+            # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
+            q_quant, q_scale = wq_a.quantize(hidden_states)
+            kv_quant_done = None
+            if share_quant:
+                kv_quant, kv_scale = q_quant, q_scale
+            else:
+                q_quant_done = main_stream.record_event()
+                with npu_stream_switch(aux_stream):
+                    aux_stream.wait_event(q_quant_done)
+                    kv_quant, kv_scale = wkv.quantize(hidden_states)
+                    kv_quant_done = aux_stream.record_event()
+            q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
+
+            # Part 2: Q normalization/quantization (Vector) overlaps KV matmul (Cube).
+            part2_start = main_stream.record_event()
+            if kv_quant_done is not None:
+                main_stream.wait_event(kv_quant_done)
             with npu_stream_switch(aux_stream):
-                aux_stream.wait_event(q_quant_done)
-                kv_quant, kv_scale = wkv.quantize(hidden_states)
-                kv_quant_done = aux_stream.record_event()
-        q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
+                aux_stream.wait_event(part2_start)
+                kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
+                kv_matmul_done = aux_stream.record_event()
 
-        # Part 2: Q normalization/quantization (Vector) overlaps KV matmul (Cube).
-        part2_start = main_stream.record_event()
-        if kv_quant_done is not None:
-            main_stream.wait_event(kv_quant_done)
-        with npu_stream_switch(aux_stream):
-            aux_stream.wait_event(part2_start)
-            kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
-            kv_matmul_done = aux_stream.record_event()
-        qr = attn.q_norm(q_a)
-        q_b_quant, q_b_scale = wq_b.quantize(qr)
-
+        if getattr(attn,"use_tilekernels_qkv_norm",False):
+            from vllm_ascend.models.deepseek_v41.front_qkv_handoff import normalize_q_for_projection
+            if os.getenv("DI151_QKV_NORM")=="2":
+                from vllm_ascend.models.deepseek_v41.front_qkv_handoff import normalize_strided_kv
+                qr=normalize_strided_kv(q_a,attn.q_norm.weight,attn.q_norm.variance_epsilon)
+                q_b_quant,q_b_scale=wq_b.quantize(qr)
+            else:
+                q_b_quant,q_b_scale,qr=normalize_q_for_projection(q_a,attn.q_norm,return_bf16=True)
+        else:
+            qr=attn.q_norm(q_a)
+            q_b_quant,q_b_scale=wq_b.quantize(qr)
         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
         # A5 prefill/mixed cache publication follows the stream join below.
         write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
+        fused_swa=(os.getenv("DI151_FUSED_WRITER")=="1" and os.getenv("DI151_NATIVE")=="1"
+                   and global_meta is not None and global_meta.num_prefills==0
+                   and global_meta.num_actual_reqs==64 and hidden_states.shape[0] in (48,64))
+        draft_write=(os.getenv("DI151_FUSED_WRITER")=="1" and os.getenv("DI151_NATIVE")=="1"
+                   and global_meta is None and swa_metadata.causal is False and hidden_states.shape[0]==192
+                   and swa_metadata.flat_slot_mapping is not None)
         part3_start = main_stream.record_event()
-        main_stream.wait_event(kv_matmul_done)
+        if kv_matmul_done is not None:
+            main_stream.wait_event(kv_matmul_done)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
-            self._apply_rotary(attn, kv, cos, sin)
-            if not write_cache_on_main:
-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+            if draft_write:
+                from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import fused_norm_rope_write
+                pos=torch.arange(kv.shape[0],device=kv.device,dtype=torch.int32)
+                rope=torch.cat((cos[:,0,0,::2],sin[:,0,0,::2]),dim=-1).float()
+                fused_norm_rope_write(attn.dsa_attn.swa_cache_layer.kv_cache,swa_metadata.flat_slot_mapping[:kv.shape[0]].int().contiguous(),kv.contiguous(),attn.kv_norm.weight,attn.kv_norm.variance_epsilon,pos,rope)
+            elif fused_swa:
+                from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import fused_norm_rope_write
+                rows=kv.shape[0]
+                tmp=torch.empty((1,128,1,528),device=kv.device,dtype=torch.uint8)
+                pos=torch.arange(rows,device=kv.device,dtype=torch.int32)
+                rope=torch.cat((cos[:,0,0,::2],sin[:,0,0,::2]),dim=-1).float()
+                fused_norm_rope_write(tmp,pos,kv.contiguous(),attn.kv_norm.weight,attn.kv_norm.variance_epsilon,pos,rope)
+                packed_rows=tmp.view(128,528)[:rows]
+            else:
+                if getattr(attn,"use_tilekernels_qkv_norm",False):
+                    from vllm_ascend.models.deepseek_v41.front_qkv_handoff import normalize_strided_kv
+                    kv=normalize_strided_kv(kv,attn.kv_norm.weight,attn.kv_norm.variance_epsilon)
+                else:
+                    kv=attn.kv_norm(kv)
+                kv=kv.view(-1,1,attn.head_dim)
+                self._apply_rotary(attn, kv, cos, sin)
+                if not write_cache_on_main:
+                    self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
         main_stream.wait_stream(aux_stream)
-        if write_cache_on_main:
+        if fused_swa:
+            from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPImpl
+            gathered=AscendDSAV41PCPImpl._gather_cache_rows(packed_rows,swa_metadata)
+            scatter_cache_sk(attn.dsa_attn.swa_cache_layer.kv_cache,global_meta.slot_mapping,gathered)
+        elif write_cache_on_main and not draft_write:
             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
             qr = (q_b_quant, q_b_scale)
@@ -654,6 +723,17 @@ class AscendDSAV41Impl:
         # PCP restoration may remove padding retained by the source RoPE tables.
         source_cos = source_cos[:num_tokens]
         source_sin = source_sin[:num_tokens]
+        import os
+        if os.getenv("DI151_FUSED_WRITER")=="1":
+            from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import fused_norm_rope_write
+            rope=torch.cat((source_cos[:,0,0,::2],source_sin[:,0,0,::2]),dim=-1).float()
+            pos=torch.arange(num_tokens,device=latent.device,dtype=torch.int32)
+            normalized=fused_norm_rope_write(attn.long_kv_cache.kv_cache,
+                compressor_metadata.cache.flat_slot_mapping[:num_tokens].int().contiguous(),latent,
+                attn.compressor.norm.weight,attn.compressor.norm.variance_epsilon,pos,rope,return_norm=True)
+            if num_tokens:
+                attn.indexer.update_keys(normalized,indexer_metadata.cache.slot_mapping[:num_tokens],source_cos,source_sin)
+            return
         index_slots = indexer_metadata.cache.slot_mapping[:num_tokens]
         long_slots = compressor_metadata.cache.slot_mapping[:num_tokens]
         attn.indexer.update_keys(
@@ -697,6 +777,27 @@ class AscendDSAV41Impl:
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
+        import os
+        from vllm.config import get_current_vllm_config
+        if (os.getenv("DI151_MQA")=="1" and metadata.swa.num_prefills==0
+                and metadata.indexer.cache.num_reqs and prepared_indexer.quantized_query is not None):
+            from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c2_indexer import page_view,select
+            query,sf,w=prepared_indexer.quantized_query,prepared_indexer.query_scale,prepared_indexer.weights
+            slots=metadata.swa.flat_slot_mapping
+            if slots is None:slots=metadata.swa.slot_mapping
+            if self.role.compress_ratio==1:
+                from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c1_indexer import select_c1
+                selected=select_c1(source_cache,self.index_k_source_prefix,self.role.layer_idx,
+                    self.role.is_candidate_source,self.topology.candidate_block_size,query,sf,w,positions,slots,
+                    metadata.indexer.cache,attn.indexer.mqa_context,shared)
+            else:
+                from vllm_ascend.ops.di151_blocked import get
+                blocked=get(source_cache) if os.getenv("DI151_BLOCKED")=="1" else None
+                selected=select(blocked if blocked is not None else page_view(source_cache),query,sf,w,positions,slots,metadata.indexer.cache,
+                    attn.indexer.mqa_context//2,shared.topk_indices[:num_tokens],
+                    None if shared.topk_lengths is None else shared.topk_lengths[:num_tokens],blocked_layout=blocked is not None)
+            if selected is None:raise RuntimeError("DI151 MQA contract failure")
+            return selected
         selected, candidates = attn.indexer.select_projected(
             prepared_indexer.query,
             prepared_indexer.weights,
@@ -850,7 +951,16 @@ class AscendDSAV41Impl:
         else:
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
-        self._project_output(attn, attention_output, hidden_states, projected=output)
+        import os
+        _di151_draft_wo = os.getenv("DI151_DRAFT_WO") == "1"
+        self._project_output(
+            attn,
+            attention_output,
+            hidden_states,
+            projected=output,
+            decode_only=((metadata.swa.num_prefills == 0 and metadata.swa.num_decodes == metadata.swa.num_reqs) or (
+                _di151_draft_wo and getattr(metadata.swa,"causal",True) is False and hidden_states.shape[0] == 192)),
+        )
         maybe_save_kv_layer_to_connector(attn.v41_layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
         return output
 

@@ -675,6 +675,14 @@ class AscendConfig:
             get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
         )
     )
+    # Optional V4.1 decode output projection; shape/parallelism guards retain the baseline path.
+    enable_deepgemm_wo_projection: bool = False
+    # Optional V4.1 FFN-input HCPost, HCPre and RMSNorm fusion.
+    enable_deepgemm_mega_mhc: bool = False
+    enable_deepgemm_mega_moe: bool = False
+    enable_deepgemm_mega_moe_shared: bool = False
+    enable_deepgemm_mega_gate: bool = False
+    enable_deepgemm_lmhead: bool = False
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
@@ -772,6 +780,10 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.enable_deepgemm_mega_gate and not (
+            self.enable_deepgemm_mega_moe and self.enable_deepgemm_mega_moe_shared
+        ):
+            raise ValueError("enable_deepgemm_mega_gate requires routed MegaMoE and shared expert fusion")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.

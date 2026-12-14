@@ -299,15 +299,13 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
-        for layer in self.layers.values():
-            last_layer = layer
-            hidden_states, pre_mix = layer(
-                positions,
-                hidden_states,
-                pre_mix,
-                llama_4_scaling=None,
-                input_ids=input_ids,
-            )
+        from .model import _di151_layer
+        _di_prepared=None
+        _layers=list(self.layers.values())
+        for _idx,layer in enumerate(_layers):
+            last_layer=layer
+            _next=_layers[_idx+1] if _idx+1<len(_layers) else None
+            hidden_states,pre_mix,_di_prepared=_di151_layer(layer,_next,positions,hidden_states,pre_mix,input_ids,_di_prepared)
         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
         if self.use_sequence_parallel_moe:
@@ -358,6 +356,17 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             if layer_context_slot_mapping is None:
                 continue
             attn = layer.self_attn
+            import os
+            if (os.getenv("DI151_FUSED_WRITER")=="1" and os.getenv("DI151_NATIVE")=="1"
+                    and kv.shape[0]==256 and layer_context_slot_mapping.ndim==1
+                    and layer_context_slot_mapping.numel()==kv.shape[0]):
+                from .flashmla_native.native_kv import fused_norm_rope_write
+                name=attn.rotary_emb.layername
+                table=torch.cat((rope[0][name][:,0,0,::2],rope[1][name][:,0,0,::2]),dim=-1).float()
+                pos=torch.arange(kv.shape[0],device=kv.device,dtype=torch.int32)
+                fused_norm_rope_write(attn.dsa_attn.swa_cache_layer.kv_cache,layer_context_slot_mapping.int().contiguous(),
+                                      kv.contiguous(),attn.kv_norm.weight,attn.kv_norm.variance_epsilon,pos,table)
+                continue
             shared_kv = self._project_shared_kv(kv, context_positions, attn, rope=rope)
             self._store_standard_swa_kv(shared_kv, layer_context_slot_mapping, attn)
 
@@ -417,6 +426,10 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
+        import os
+        if os.getenv("DI151_DRAFT_HEAD") == "1":
+            from vllm_ascend.ops.deepgemm_lmhead import try_project
+            self.lm_head.use_deepgemm_lmhead = True
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.set_moe_parameters()
         from vllm_ascend.ascend_forward_context import MoECommType
@@ -626,6 +639,8 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                 loaded_params.add(name)
 
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
+        from .front_qkv_handoff import prepare_layers
+        prepare_layers(self.model.layers.values(),kind="mtp")
         return loaded_params
 
     def _remap_checkpoint_name(self, name: str) -> str | None:

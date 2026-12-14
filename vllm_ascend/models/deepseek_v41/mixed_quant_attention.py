@@ -255,6 +255,22 @@ def qsmla(
     softmax_scale,
     compressed_lengths=None,
 ):
+    import os
+    if os.getenv("DI151_NATIVE")=="1":
+        from vllm_ascend.models.deepseek_v41.flashmla_native.native_attention import forward
+        from types import SimpleNamespace
+        # The existing PCP builder keeps rank-local request coordinates and physical slots.
+        fields=dict(vars(metadata.swa))
+        if fields.get("flat_slot_mapping") is None:fields["flat_slot_mapping"]=metadata.swa.slot_mapping
+        fields.update(flashmla_decode_rows=None,flashmla_long_topk=0)
+        adapted=SimpleNamespace(swa=SimpleNamespace(**fields),attention=metadata.attention)
+        draft = metadata.swa.causal is False and cmp_kv is None
+        if draft:
+            from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_decode_metadata import prepare_swa_rows
+            swa=adapted.swa
+            swa.flashmla_decode_rows=prepare_swa_rows(swa.positions[:q.shape[0]],swa.query_start_loc,
+                swa.flat_slot_mapping,(swa.ori_sparse_indices,swa.ori_topk_length,swa.block_table,ori_kv.shape[1]),0)
+        return forward(q,ori_kv,cmp_kv,adapted,compressed_indices,compressed_lengths,sinks,softmax_scale,window_size,force_sparse_decode=draft)
     ori_indices, ori_lengths = _resolve_window_indices(q, metadata, window_size)
     has_cmp = cmp_kv is not None
     if has_cmp:
@@ -300,6 +316,11 @@ def write_attention_cache(
     *,
     kind: str,
 ) -> None:
+    import os
+    if os.getenv("DI151_NATIVE")=="1":
+        from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import write
+        write(cache,flat_slots,values)
+        return
     if kind == "cmp":
         cache_arg = cache
         group_size = 16

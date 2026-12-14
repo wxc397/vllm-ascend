@@ -25,6 +25,7 @@ from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_v
 from vllm.distributed import (
     get_engram_dp_size,
     get_ep_group,
+    get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -1001,6 +1002,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         quant_config = vllm_config.quant_config
         parallel_config = vllm_config.parallel_config
         self.prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
+        self.prefill_context_parallel_rank = (
+            get_pcp_group().rank_in_group if self.prefill_context_parallel_size > 1 else 0
+        )
 
         self.hidden_size = config.hidden_size
         max_position_embeddings = config.rope_parameters["original_max_position_embeddings"]
@@ -1031,6 +1035,13 @@ class DeepseekV41DecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp",
             is_draft_layer=is_draft_layer,
         )
+        self.enable_deepgemm_mega_mhc = get_ascend_config().enable_deepgemm_mega_mhc
+        self._deepgemm_mhc_supported = False
+        if self.enable_deepgemm_mega_mhc:
+            from vllm_ascend.ops.dsv41_deepgemm_mhc import supports_mega_mhc
+
+            # Resolve native device capabilities before torch.compile traces forward.
+            self._deepgemm_mhc_supported = supports_mega_mhc(torch.device("npu", torch.npu.current_device()))
         self.input_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
@@ -1082,6 +1093,75 @@ class DeepseekV41DecoderLayer(nn.Module):
             comb.unsqueeze(0),
         ).squeeze(0)
 
+    def _supports_mega_mhc(self, x, residual):
+        return (
+            getattr(self, "enable_deepgemm_mega_mhc", False)
+            and self._deepgemm_mhc_supported
+            and not self.use_sequence_parallel
+            and self.mlp.tp_size == 1
+            and self.hc_mult == 4
+            and self.hidden_size > 0
+            and self.hidden_size % 1024 == 0
+            and x.device.type == "npu"
+            and x.ndim == 2
+            and x.shape[-1] == self.hidden_size
+            and x.shape[0] > 0
+            and residual.shape == (x.shape[0], self.hc_mult, self.hidden_size)
+            and x.dtype == residual.dtype == torch.bfloat16
+            and self.post_attention_layernorm.weight.dtype == torch.bfloat16
+        )
+
+    def _zero_mega_mhc_padding(self, hidden_states):
+        if not (
+            getattr(self, "enable_deepgemm_mega_mhc", False)
+            and self._deepgemm_mhc_supported
+            and not self.use_sequence_parallel
+            and self.mlp.tp_size == 1
+            and is_forward_context_available()
+        ):
+            return hidden_states
+        padding = getattr(get_forward_context(), "is_padding", None)
+        if padding is None:
+            return hidden_states
+        # MoE leaves padded rows unspecified. Their stale values can overflow
+        # MegaMHC's mix reductions and poison subsequent expert communication.
+        # Clear them before HCPre so every mix consumed by the fusion is finite.
+        num_local_tokens = hidden_states.shape[0]
+        if self.prefill_context_parallel_size > 1 and padding.numel() != num_local_tokens:
+            # PCP may expose the rank-major mask used by MoE token all-gather.
+            # Attention and HC stay in local token order; select this rank's rows.
+            expected_tokens = self.prefill_context_parallel_size * num_local_tokens
+            if padding.numel() != expected_tokens:
+                raise ValueError("MegaMHC PCP padding mask does not match the local token extent")
+            padding = padding.view(self.prefill_context_parallel_size, num_local_tokens)[
+                self.prefill_context_parallel_rank
+            ]
+        return hidden_states.masked_fill(padding[:num_local_tokens].view(-1, 1, 1), 0)
+
+    def _mega_mhc_ffn_input(self, x, residual, pre, post, comb):
+        # PCP cache-write gathers are internal to attention. Its output and the
+        # residual/HC states retain the same rank-local token order here.
+        from vllm_ascend.ops.di151_handoff import handoff as mega_mhc
+
+        return mega_mhc(
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            self.post_attention_layernorm.weight,
+            self.norm_eps,
+            self.hc_eps,
+            self.hc_sinkhorn_iters,
+        )
+
+    def _zero_cross_padding(self,x):
+        expanded=x.unsqueeze(1).expand(-1,self.hc_mult,-1)
+        return self._zero_mega_mhc_padding(expanded)[:,0,:].contiguous()
+
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""
         assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
@@ -1103,41 +1183,78 @@ class DeepseekV41DecoderLayer(nn.Module):
         pre_mix,
         llama_4_scaling=None,
         input_ids=None,
+        attention_inputs=None,
+        next_layer=None,
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
+        hidden_states = self._zero_mega_mhc_padding(hidden_states)
         residual = hidden_states
-        x, attn_post, attn_comb, attn_pre = self.hc_pre(
-            hidden_states,
-            self.hc_attn_fn,
-            self.hc_attn_scale,
-            self.hc_attn_base,
-            pre_mix,
-        )
-        x = self.input_layernorm(x)
+        if attention_inputs is None:
+            x, attn_post, attn_comb, attn_pre = self.hc_pre(
+                hidden_states,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                pre_mix,
+            )
+            x = self.input_layernorm(x)
+        else:
+            x, attn_post, attn_comb, attn_pre = attention_inputs[:4]
         if use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        x = self.self_attn(positions, x, llama_4_scaling)
+        self.self_attn._di_front = attention_inputs[4] if attention_inputs is not None and len(attention_inputs)>4 and not use_sequence_parallel else None
+        try:
+            x = self.self_attn(positions, x, llama_4_scaling)
+        finally:
+            self.self_attn._di_front = None
         if use_sequence_parallel:
             x = sp_reduce_scatter(x)
-        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
-
+        if self._supports_mega_mhc(x, residual):
+            hidden_states, x, ffn_post, ffn_comb, ffn_pre = self._mega_mhc_ffn_input(
+                x, residual, attn_pre, attn_post, attn_comb
+            )
+        else:
+            hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
+            x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
+                hidden_states,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                attn_pre,
+            )
+            x = self.post_attention_layernorm(x)
         residual = hidden_states
-        x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
-            hidden_states,
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            attn_pre,
-        )
-        x = self.post_attention_layernorm(x)
         x = self.mlp(
             x,
             input_ids=input_ids,
             already_sequence_parallel=use_sequence_parallel,
         )
+        if (next_layer is not None and next_layer.engram is None and next_layer.layer_idx != 20
+                and self._supports_mega_mhc(x,residual) and next_layer._supports_mega_mhc(x,residual)):
+            from vllm_ascend.ops.dsv41_deepgemm_mhc import mega_mhc
+            # The native kernel consumes [M,H] plus the [M,4,H] residual.
+            x = next_layer._zero_cross_padding(x)
+            import os
+            from vllm_ascend.ops.di151_handoff import front_mhc
+            call=front_mhc if os.getenv('DI151_FP8_HANDOFF')=='1' and x.shape[0] in (64,192) else mega_mhc
+            result=call(x,residual,ffn_pre,ffn_post,ffn_comb,
+                next_layer.hc_attn_fn,next_layer.hc_attn_scale,next_layer.hc_attn_base,
+                next_layer.input_layernorm.weight,next_layer.norm_eps,next_layer.hc_eps,next_layer.hc_sinkhorn_iters)
+            hidden_states,y,post,comb,pre=result[:5]
+            front=result[5:] if len(result)==7 else None
+            return hidden_states,ffn_pre,(y,post,comb,pre,front)
         hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
-        return hidden_states, ffn_pre
+        return (hidden_states, ffn_pre, None) if attention_inputs is not None or next_layer is not None else (hidden_states, ffn_pre)
 
+
+
+def _di151_layer(layer,next_layer,positions,hidden,pre,input_ids,prepared):
+    import os
+    if os.getenv("DI151_CROSS_MHC") != "1":
+        h,p=layer(positions,hidden,pre,None,input_ids=input_ids)
+        return h,p,None
+    result=layer(positions,hidden,pre,None,input_ids=input_ids,attention_inputs=prepared,next_layer=next_layer)
+    return result if len(result)==3 else (*result,None)
 
 @support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": 0, "intermediate_tensors": 0, "inputs_embeds": 0})
 class DeepseekV41Model(nn.Module, EagleModelMixin):
@@ -1968,6 +2085,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             pre_mix[:, 0] = 1.0
         last_layer = None
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
+        _di_prepared=None
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
                 assert self.decoder_replay_layer_name is not None
@@ -2022,7 +2140,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     active_mask,
                     self.engram_rotation if self.engram_rotated else None,
                 )
-            hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=input_ids)
+            _next=self.layers[layer.layer_idx+1] if layer.layer_idx+1<self.end_layer else None
+            hidden_states,pre_mix,_di_prepared=_di151_layer(layer,_next,positions,hidden_states,pre_mix,input_ids,_di_prepared)
         if not pp_group.is_last_rank:
             if use_sequence_parallel:
                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
@@ -2054,6 +2173,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 
     def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids):
         aux = []
+        _di_prepared=None
         for layer_idx in range(self.decoder_replay_start, self.end_layer):
             layer = self.layers[layer_idx]
             if layer.layer_idx in self.aux_hidden_state_layers:
@@ -2061,7 +2181,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 if self.use_sequence_parallel:
                     residual = sp_all_gather(residual)[: positions.shape[0]]
                 aux.append(residual)
-            hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=input_ids)
+            _next=self.layers[layer.layer_idx+1] if layer.layer_idx+1<self.end_layer else None
+            hidden_states,pre_mix,_di_prepared=_di151_layer(layer,_next,positions,hidden_states,pre_mix,input_ids,_di_prepared)
         return hidden_states, pre_mix, *aux
 
 
@@ -2106,6 +2227,11 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                     config.hidden_size,
                     quant_config=quant_config,
                     prefix=maybe_prefix(prefix, "lm_head"),
+                )
+                self.lm_head.use_deepgemm_lmhead = (
+                    get_ascend_config().enable_deepgemm_lmhead
+                    and vllm_config.parallel_config.tensor_parallel_size == 1
+                    and vllm_config.lora_config is None
                 )
             else:
                 self.lm_head = PPMissingLayer()
@@ -2530,6 +2656,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             if not is_fusion_moe_shared_experts_layer:
                 loaded_params.add(name)
 
+        from .front_qkv_handoff import prepare_layers
+        prepare_layers(self.model.layers)
+        from vllm_ascend.ops.di151_c2 import prepare
+        prepare(self)
         return loaded_params
 
     @property

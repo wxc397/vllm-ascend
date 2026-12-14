@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E402
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -339,3 +340,95 @@ def test_v41_dspark_decoder_uses_draft_experts_instead_of_target_config():
         assert call.kwargs["config"].n_routed_experts == 128
         assert call.kwargs["is_draft_layer"]
     assert config.model_config.hf_config.n_routed_experts == 384
+
+
+@pytest.mark.parametrize("all_padding", [False, True])
+def test_mega_mhc_zeroes_only_padding_before_hc_pre(all_padding):
+    layer = _layer()
+    layer.enable_deepgemm_mega_mhc = True
+    layer._deepgemm_mhc_supported = True
+    layer.use_sequence_parallel = False
+    layer.prefill_context_parallel_size = 1
+    layer.mlp = SimpleNamespace(tp_size=1)
+    hidden = torch.randn(4, 4, 8, dtype=torch.bfloat16)
+    padding = torch.tensor([True, True, True, True] if all_padding else [False, True, False, True])
+    hidden[padding] = float("nan")
+    with (
+        patch.object(deepseek_v41_module, "is_forward_context_available", return_value=True),
+        patch.object(deepseek_v41_module, "get_forward_context", return_value=SimpleNamespace(is_padding=padding)),
+    ):
+        cleaned = layer._zero_mega_mhc_padding(hidden)
+    assert torch.count_nonzero(cleaned[padding]) == 0
+    assert torch.equal(cleaned[~padding], hidden[~padding])
+    assert torch.isnan(hidden[padding]).all()
+
+
+def test_disabled_mega_mhc_preserves_the_original_hidden_states():
+    layer = _layer()
+    layer.enable_deepgemm_mega_mhc = False
+    hidden = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+    with patch.object(deepseek_v41_module, "get_forward_context") as context:
+        assert layer._zero_mega_mhc_padding(hidden) is hidden
+    context.assert_not_called()
+
+
+@pytest.mark.parametrize("pcp_size", [1, 2, 4, 8])
+def test_mega_mhc_accepts_pcp_local_tokens_without_tp_or_sp(pcp_size):
+    layer = _layer()
+    layer.enable_deepgemm_mega_mhc = True
+    layer._deepgemm_mhc_supported = True
+    layer.use_sequence_parallel = False
+    layer.prefill_context_parallel_size = pcp_size
+    layer.mlp = SimpleNamespace(tp_size=1)
+    layer.hidden_size = 1024
+    layer.post_attention_layernorm = SimpleNamespace(weight=SimpleNamespace(dtype=torch.bfloat16))
+    x = SimpleNamespace(device=SimpleNamespace(type="npu"), ndim=2, shape=(3, 1024), dtype=torch.bfloat16)
+    residual = SimpleNamespace(shape=(3, 4, 1024), dtype=torch.bfloat16)
+    assert layer._supports_mega_mhc(x, residual)
+    layer.mlp.tp_size = 2
+    assert not layer._supports_mega_mhc(x, residual)
+    layer.mlp.tp_size = 1
+    layer.use_sequence_parallel = True
+    assert not layer._supports_mega_mhc(x, residual)
+
+
+@pytest.mark.parametrize("pcp_rank", range(4))
+@pytest.mark.parametrize("gathered_mask", [False, True])
+def test_mega_mhc_pcp_padding_uses_the_owning_rank(pcp_rank, gathered_mask):
+    layer = _layer()
+    layer.enable_deepgemm_mega_mhc = True
+    layer._deepgemm_mhc_supported = True
+    layer.use_sequence_parallel = False
+    layer.prefill_context_parallel_size = 4
+    layer.prefill_context_parallel_rank = pcp_rank
+    layer.mlp = SimpleNamespace(tp_size=1)
+    masks = torch.tensor([[False, False, False], [False, True, False],
+                          [True, True, True], [True, False, True]])
+    local_mask = masks[pcp_rank]
+    hidden = torch.randn(3, 4, 8, dtype=torch.bfloat16)
+    hidden[local_mask] = float("nan")
+    mask = masks.flatten() if gathered_mask else local_mask
+    with (
+        patch.object(deepseek_v41_module, "is_forward_context_available", return_value=True),
+        patch.object(deepseek_v41_module, "get_forward_context", return_value=SimpleNamespace(is_padding=mask)),
+    ):
+        actual = layer._zero_mega_mhc_padding(hidden)
+    assert torch.count_nonzero(actual[local_mask]) == 0
+    assert torch.equal(actual[~local_mask], hidden[~local_mask])
+    assert torch.isnan(hidden[local_mask]).all()
+
+
+def test_mega_mhc_rejects_ambiguous_pcp_padding_extent():
+    layer = _layer()
+    layer.enable_deepgemm_mega_mhc = True
+    layer._deepgemm_mhc_supported = True
+    layer.use_sequence_parallel = False
+    layer.prefill_context_parallel_size = 4
+    layer.prefill_context_parallel_rank = 2
+    layer.mlp = SimpleNamespace(tp_size=1)
+    with (
+        patch.object(deepseek_v41_module, "is_forward_context_available", return_value=True),
+        patch.object(deepseek_v41_module, "get_forward_context", return_value=SimpleNamespace(is_padding=torch.zeros(7, dtype=torch.bool))),
+        pytest.raises(ValueError, match="local token extent"),
+    ):
+        layer._zero_mega_mhc_padding(torch.zeros(3, 4, 8))

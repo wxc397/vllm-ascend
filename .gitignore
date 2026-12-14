@@ -238,3 +238,6 @@ csrc/third_party/
 
 # local build cache
 .vllm_ascend/
+
+# Generated optional DeepGEMM backend (built for the current Torch/CANN ABI).
+/vllm_ascend/third_party/deep_gemm/

@@ -49,6 +49,9 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
         # FP8 values followed by one BF16 scale per 32 values.
         head_size += (head_size // 32) * torch.bfloat16.itemsize
         dtype = torch.uint8
+        import os
+        if os.getenv("DI151_NATIVE")=="1":
+            head_size=MLA_HEAD_DIM+MLA_HEAD_DIM//32
         cache_dtype = "a5_mxfp8_bf16_scale"
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
@@ -70,6 +73,9 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
         # Two FP4 values per byte, followed by one BF16 scale per 16 values.
         head_size = head_size // 2 + (head_size // 16) * torch.bfloat16.itemsize
         dtype = torch.uint8
+        import os
+        if os.getenv("DI151_NATIVE")=="1":
+            head_size=MLA_HEAD_DIM//2+MLA_HEAD_DIM//16
         scale_dtype = torch.bfloat16
     else:
         dtype = torch.bfloat16
